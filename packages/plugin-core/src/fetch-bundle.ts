@@ -47,6 +47,7 @@ export async function fetchEdgeBundle(settings: PluginSettings): Promise<EdgeBun
         [API_KEY_HEADER]: settings.apiKey,
         [CONTRACT_VERSION_HEADER]: String(EDGE_BUNDLE_CONTRACT_VERSION),
       },
+      ...(settings.timeoutMs ? { signal: AbortSignal.timeout(settings.timeoutMs) } : {}),
     });
     if (!response.ok) return null;
     const body = (await response.json()) as unknown;

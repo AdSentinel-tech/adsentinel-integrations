@@ -20,6 +20,8 @@ export interface PluginSettings {
   siteHost?: string;
   /** The fetch to use; defaults to the global `fetch`. Injectable so tests need no network. */
   fetchImpl?: typeof fetch;
+  /** Abort the bundle request after this many milliseconds (a timeout is a failure: null). Unset: no timeout. */
+  timeoutMs?: number;
 }
 
 /** How the site is served: from the shared serving host, or from the publisher's own host. */
@@ -50,6 +52,20 @@ export interface EdgeBundle {
   tags: string;
   /** How long the bundle may be cached, in seconds. */
   ttlSeconds: number;
+  /**
+   * Name prefixes of the cookies that are AdSentinel's on this domain (its own state and the re-homed
+   * ad-tech cookies). Every other cookie is the site's own and never leaves the site's domain.
+   * Absent (older control API): an edge falls back to its fixed default prefixes.
+   */
+  ownCookiePrefixes?: string[];
+  /**
+   * Paths of this site that are never relayed even when they look like AdSentinel's (an entry ending
+   * with `/` matches by prefix, else exactly). Set per site by AdSentinel, so the publisher never edits
+   * its edge: e.g. a site serving its own files under one of the own path names.
+   */
+  excludePaths?: string[];
+  /** Cookie names whose presence means "inject no tag" (e.g. a publisher's ad-free members). Absent: always inject. */
+  skipTagCookies?: string[];
 }
 
 /** A stale-while-revalidate holder of a site's bundle. */

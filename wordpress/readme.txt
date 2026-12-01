@@ -4,7 +4,7 @@ Tags: adsentinel, adblock recovery, ad serving, head tags
 Requires at least: 5.5
 Tested up to: 6.7
 Requires PHP: 7.4
-Stable tag: 1.0.0
+Stable tag: 1.0.1
 License: MIT
 License URI: https://opensource.org/licenses/MIT
 
@@ -96,6 +96,15 @@ install:
    * Restore the correct control origin afterwards.
 
 == Changelog ==
+
+= 1.0.1 =
+* A failed fetch (control API down or slow, wrong credentials) is no longer
+  retried on every page: the stale tags (or nothing) are served for 60 seconds
+  before the next attempt, so a page never waits on the API more than once a
+  minute.
+* The first save of a setting now clears the cached tags too (it is an
+  add_option in WordPress, which did not trigger the flush).
+* The settings page now confirms a save ("Settings saved.").
 
 = 1.0.0 =
 * Initial release: dynamic, cached, fail-open injection of the two AdSentinel

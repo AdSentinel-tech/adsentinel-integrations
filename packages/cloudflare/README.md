@@ -3,14 +3,28 @@
 The AdSentinel publisher edge for a site served through Cloudflare. Installed once on the
 publisher's own zone, it:
 
-- relays to AdSentinel every request whose path belongs to AdSentinel, with the visitor's
-  host, IP and country in signed `x-as-edge-*` headers;
+- for a site served first-party (from its own host), relays to AdSentinel every request
+  whose path belongs to AdSentinel, with the visitor's host, IP and country in signed
+  `x-as-edge-*` headers. The site's credentials never leave its domain: `Authorization`
+  is dropped and only AdSentinel's own cookies travel. A hosted site relays nothing: a
+  path on its domain that merely looks like AdSentinel's reaches its origin;
 - injects the site's two serving tags at the start of `<head>` of every HTML page the
   origin answers;
 - passes everything else through untouched.
 
+Per-site options come with the site's settings from the control API, so the edge never
+needs editing to change them: paths of the site that are never relayed
+(`excludePaths`), and cookies whose presence means "no tags" for that visitor, such as
+ad-free members (`skipTagCookies`).
+
 It is fail-open: if the control API is unreachable or the credentials are wrong, the site
-is served exactly as if the edge were not there.
+is served exactly as if the edge were not there. The settings request times out after
+1 s, and a failed refresh is not retried for 60 s.
+
+Subrequests: the site's settings are kept for their TTL (300 s) in the isolate's memory,
+so a page costs one subrequest (the origin fetch), plus one for the settings once per TTL.
+This keeps a Snippet within the 2 subrequests of a Cloudflare Pro plan. The Snippet does
+not use the Cloudflare Cache API; the Worker entry also keeps a copy there.
 
 The plugin credentials (API id and key) come from the AdSentinel console
 (site → Serving).

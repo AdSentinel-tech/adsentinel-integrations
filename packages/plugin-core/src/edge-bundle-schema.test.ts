@@ -55,9 +55,21 @@ describe('EDGE_BUNDLE_SCHEMA', () => {
     expect(validate({ ...ACTIVE, ownPaths: ['sdk.js'] })).toBe(false);
   });
 
-  it('requires exactly the fields of the EdgeBundle type', () => {
+  it('accepts the optional per-site fields, and rejects them malformed', () => {
+    const validate = validator();
+    const withOptions: Required<EdgeBundle> = { ...ACTIVE, ownCookiePrefixes: ['as_', '__as', 'img_'], excludePaths: ['/fonts/', '/resources'], skipTagCookies: ['member_adfree'] };
+    expect(validate(withOptions), JSON.stringify(validate.errors)).toBe(true);
+    expect(validate({ ...ACTIVE, excludePaths: ['fonts/'] })).toBe(false);
+    expect(validate({ ...ACTIVE, skipTagCookies: [''] })).toBe(false);
+  });
+
+  it('requires exactly the required fields of the EdgeBundle type, and describes every field', () => {
     // A field added to the type but not to the schema (or the reverse) fails here.
     expect([...EDGE_BUNDLE_SCHEMA.required].sort()).toEqual(Object.keys(ACTIVE).sort());
-    expect(Object.keys(EDGE_BUNDLE_SCHEMA.properties).sort()).toEqual(Object.keys(ACTIVE).sort());
+    const everyField: Record<keyof EdgeBundle, true> = {
+      host: true, active: true, generation: true, mode: true, origin: true, servingHost: true, routePrefixes: true, ownPaths: true,
+      tagId: true, markerPrefix: true, tags: true, ttlSeconds: true, ownCookiePrefixes: true, excludePaths: true, skipTagCookies: true,
+    };
+    expect(Object.keys(EDGE_BUNDLE_SCHEMA.properties).sort()).toEqual(Object.keys(everyField).sort());
   });
 });
