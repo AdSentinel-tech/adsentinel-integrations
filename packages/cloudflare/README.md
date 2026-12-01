@@ -19,12 +19,28 @@ ad-free members (`skipTagCookies`).
 
 It is fail-open: if the control API is unreachable or the credentials are wrong, the site
 is served exactly as if the edge were not there. The settings request times out after
-1 s, and a failed refresh is not retried for 60 s.
+1 s.
 
-Subrequests: the site's settings are kept for their TTL (300 s) in the isolate's memory,
-so a page costs one subrequest (the origin fetch), plus one for the settings once per TTL.
-This keeps a Snippet within the 2 subrequests of a Cloudflare Pro plan. The Snippet does
-not use the Cloudflare Cache API; the Worker entry also keeps a copy there.
+## Caching your tags
+
+The edge follows the same rule as every AdSentinel integration:
+
+- **Normal cache**: the site's settings (and its tags) are kept for their `ttlSeconds`
+  (300 s by default), never longer than 900 s, whatever the control API sends.
+- **During an AdSentinel outage or error** (network error, timeout, 5xx, malformed
+  answer): the last good settings keep serving for at most 1 hour after they were
+  fetched; after that, no tags are injected and the page renders without them.
+- **Rejected credentials or site** (401, 403, 404: wrong API key, unknown host, site
+  removed): the held copy is dropped at once, so old tags are never served.
+- **Back-off**: after a failed or rejected request, the edge waits 60 s before asking
+  again, so an outage never costs a request per page view.
+
+Snippet: the copy lives in the isolate's memory only (no Cache API). Worker: the copy also
+goes to the Cloudflare Cache API, with `max-age=3600` and the time it was fetched, so another
+isolate never serves it past the hour; a 401/403/404 deletes it.
+
+Subrequests: a page costs one subrequest (the origin fetch), plus one for the settings once
+per TTL. This keeps a Snippet within the 2 subrequests of a Cloudflare Pro plan.
 
 The plugin credentials (API id and key) come from the AdSentinel console
 (site → Serving).

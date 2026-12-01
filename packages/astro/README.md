@@ -65,6 +65,24 @@ The integration picks a path from your project's `output`:
   no rebuild. The cache fetches the control API at most once per TTL and never
   blocks a response on it after the first load.
 
+## Caching your tags
+
+In SSR mode, the middleware cache follows the rule every AdSentinel integration shares
+(`createBundleCache` in `@adsentinel/plugin-core`):
+
+- **Normal cache**: the tags are kept for the `ttlSeconds` the control API sends
+  (300 s by default), never longer than 900 s.
+- **During an AdSentinel outage or error** (network error, timeout, 5xx, malformed
+  answer): the last good tags keep serving for at most 1 hour after they were
+  fetched; after that, nothing is injected and the page renders without tags.
+- **Rejected credentials or site** (401, 403, 404: wrong API key, unknown host,
+  site removed): the held tags are dropped at once, never served again.
+- **Back-off**: after a failed or rejected request, the control API is not asked
+  again for 60 s, so an outage never costs a request per page view.
+
+In static mode the tags are a build-time snapshot: the rule above does not apply
+to built files, which keep their tags until the next build.
+
 ## Fail-open
 
 Both paths fail open. A control-plane outage, a bad credential, an inactive or

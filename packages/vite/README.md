@@ -67,6 +67,15 @@ If you need tags that update without a redeploy, serve them at the edge
 (the Cloudflare publisher edge / dynamic first-party integration) rather than
 baking them into a static build.
 
+## Caching your tags
+
+The tags are fetched once per build and written into the output: the runtime
+caching rule of the other integrations (900 s at most, 1 hour of fallback during
+an outage, nothing after a 401/403/404) does not apply to a built file. A build
+keeps its tags until the next build; if a fetch fails at build time, that build
+ships without tags. To follow the rule at request time, inject the tags at the
+edge (`@adsentinel/cloudflare`) or from a server adapter instead.
+
 ## Fail-open
 
 AdSentinel never breaks your build or dev server. If the control API is

@@ -50,7 +50,7 @@ export interface EdgeBundle {
   markerPrefix: string | null;
   /** The ready-made HTML of the two script tags, or an empty string when inactive. */
   tags: string;
-  /** How long the bundle may be cached, in seconds. */
+  /** How long the bundle may be cached, in seconds. Integrations never cache it longer than 900 s (`MAX_TTL_SECONDS`). */
   ttlSeconds: number;
   /**
    * Name prefixes of the cookies that are AdSentinel's on this domain (its own state and the re-homed
@@ -70,6 +70,9 @@ export interface EdgeBundle {
 
 /** A stale-while-revalidate holder of a site's bundle. */
 export interface BundleCache {
-  /** The current bundle: fresh within its TTL, else the last good one while a refresh runs, else null. */
+  /**
+   * The current bundle: fresh within its TTL (at most 900 s), else the last good one while a refresh
+   * runs, for at most 1 h after it was fetched and never after a 401/403/404, else null.
+   */
   get(): Promise<EdgeBundle | null>;
 }

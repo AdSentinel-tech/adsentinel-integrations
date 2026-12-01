@@ -22,6 +22,25 @@ A control-plane outage, a bad credential, an inactive site or an empty bundle
 all resolve to **no tags**, and nothing is rendered. No code path throws into
 the host render. The site serves exactly as if the plugin were not installed.
 
+## Caching your tags
+
+A cache made with `createBundleCache` follows the rule every AdSentinel integration shares
+(`createBundleCache` in `@adsentinel/plugin-core`):
+
+- **Normal cache**: the tags are kept for the `ttlSeconds` the control API sends
+  (300 s by default), never longer than 900 s.
+- **During an AdSentinel outage or error** (network error, timeout, 5xx, malformed
+  answer): the last good tags keep serving for at most 1 hour after they were
+  fetched; after that, nothing is injected and the page renders without tags.
+- **Rejected credentials or site** (401, 403, 404: wrong API key, unknown host,
+  site removed): the held tags are dropped at once, never served again.
+- **Back-off**: after a failed or rejected request, the control API is not asked
+  again for 60 s, so an outage never costs a request per page view.
+
+`getAdSentinelTags(settings)` alone does not cache: it asks the control API on
+every call. On a page served per request, use the cache shown under
+[Caching](#caching).
+
 ## Settings
 
 Every entry point takes a `PluginSettings` (re-exported from the core package):
