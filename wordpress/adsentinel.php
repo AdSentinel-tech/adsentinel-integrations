@@ -3,7 +3,7 @@
  * Plugin Name:       AdSentinel
  * Plugin URI:        https://page-kit.io/
  * Description:       Dynamically injects the site's two AdSentinel serving tags into the top of every page's <head>, fetched from the AdSentinel control API with the site's credentials, cached, and fail-open.
- * Version:           1.0.0
+ * Version:           1.0.1
  * Requires at least: 5.5
  * Requires PHP:      7.4
  * Author:            AdSentinel
@@ -51,6 +51,13 @@ define( 'ADSENTINEL_CACHE_TTL', 300 );
  * the last good tags (the Cloudflare edge in @adsentinel/cloudflare keeps the bundle 24h for the same reason).
  */
 define( 'ADSENTINEL_STALE_TTL', DAY_IN_SECONDS );
+
+/**
+ * After a failed fetch, how long the plugin waits before asking the control API again. Without it a
+ * failure (bad credentials, control API slow or down with no stale copy) was retried on EVERY page
+ * render, each one waiting up to the HTTP timeout.
+ */
+define( 'ADSENTINEL_RETRY_AFTER', 60 );
 
 /** HTTP timeout for the control API call — short, so a hung API never stalls a page. */
 define( 'ADSENTINEL_HTTP_TIMEOUT', 2 );
@@ -164,12 +171,12 @@ function adsentinel_get_tags_html() {
 		return $tags;
 	}
 
+	// Failure: serve the stale backup (or nothing), and keep serving it as the
+	// "fresh" copy for ADSENTINEL_RETRY_AFTER so the next renders do not retry.
 	$stale = get_transient( ADSENTINEL_TRANSIENT_STALE );
-	if ( false !== $stale ) {
-		return (string) $stale;
-	}
-
-	return '';
+	$html  = false !== $stale ? (string) $stale : '';
+	set_transient( ADSENTINEL_TRANSIENT_FRESH, $html, ADSENTINEL_RETRY_AFTER );
+	return $html;
 }
 
 /**
@@ -247,10 +254,13 @@ function adsentinel_register_settings() {
 }
 add_action( 'admin_init', 'adsentinel_register_settings' );
 
-// Any settings change invalidates the cached tags.
-add_action( 'update_option_' . ADSENTINEL_OPTION_CONTROL_ORIGIN, 'adsentinel_flush_cache' );
-add_action( 'update_option_' . ADSENTINEL_OPTION_API_ID, 'adsentinel_flush_cache' );
-add_action( 'update_option_' . ADSENTINEL_OPTION_API_KEY, 'adsentinel_flush_cache' );
+// Any settings change invalidates the cached tags — the first save too, which
+// WordPress performs as add_option (update_option_* does not fire for it).
+foreach ( array( ADSENTINEL_OPTION_CONTROL_ORIGIN, ADSENTINEL_OPTION_API_ID, ADSENTINEL_OPTION_API_KEY ) as $adsentinel_option ) {
+	add_action( 'add_option_' . $adsentinel_option, 'adsentinel_flush_cache' );
+	add_action( 'update_option_' . $adsentinel_option, 'adsentinel_flush_cache' );
+}
+unset( $adsentinel_option );
 
 /**
  * Sanitize the control origin: a valid URL, or the default when empty/invalid.
@@ -316,6 +326,10 @@ function adsentinel_render_settings_page() {
 	?>
 	<div class="wrap">
 		<h1><?php echo esc_html__( 'AdSentinel', 'adsentinel' ); ?></h1>
+		<?php
+		// A top-level menu page does not print the "Settings saved." notice by itself.
+		settings_errors();
+		?>
 		<p>
 			<?php echo esc_html__( 'Injects this site\'s two AdSentinel serving tags into the top of every page. Enter the credentials from the AdSentinel console (Domain → Serving).', 'adsentinel' ); ?>
 		</p>

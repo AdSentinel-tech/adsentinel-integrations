@@ -2,11 +2,15 @@
 //
 // Runs as a Snippet (`snippet.ts`, settings baked at build) or a Worker (`worker.ts`, settings from env).
 // It fetches the site's edge bundle from the control API (the generation, the serving host, the path
-// sets, the tags) through `@adsentinel/plugin-core`, caches it in the Cloudflare `Cache` for its TTL, then:
-//   - relays to the control origin every request whose path belongs to AdSentinel (a route prefix as its
-//     first segment, or one of the own endpoint paths), with the visitor's host, IP and country in signed
-//     `x-as-edge-*` headers the control API verifies;
-//   - injects the site's tags at the start of `<head>` of every HTML page the origin answers;
+// sets, the tags) through `@adsentinel/plugin-core` and keeps it for its TTL in the isolate's memory
+// (plus the Cloudflare `Cache` for the Worker entry only), then:
+//   - for a custom-domain (first-party) site only, relays to the control origin every request whose path
+//     belongs to AdSentinel (a route prefix as its first segment, or one of the own endpoint paths) and
+//     that the site does not exclude, with the visitor's host, IP and country in signed `x-as-edge-*`
+//     headers the control API verifies, WITHOUT the site's credentials: `Authorization` is dropped and
+//     only AdSentinel's own cookies travel;
+//   - injects the site's tags at the start of `<head>` of every HTML page the origin answers, unless the
+//     visitor carries one of the site's "no tag" cookies;
 //   - passes everything else through untouched.
 // Fail-open everywhere: without a bundle (control API down, bad credentials) the site is served as if
 // AdSentinel did not exist. A thrown exception in a Snippet is a 1101 for the visitor, so nothing here
@@ -36,8 +40,40 @@ export type { EdgeBundle };
 
 /** The signed visitor headers the edge adds to a relayed request; the control API verifies them with the site's api key. */
 export const EDGE_HEADERS = { host: 'x-as-edge-host', ip: 'x-as-edge-ip', country: 'x-as-edge-country', ts: 'x-as-edge-ts', sig: 'x-as-edge-sig' } as const;
+/**
+ * Never forwarded to AdSentinel: the site's credentials stay on the site's domain (its sign-in cookies
+ * live on the domain the edge runs on). `x-as-cookie` (a cookie carrier the control API reads) is
+ * dropped too: no AdSentinel client sets it.
+ */
+const CREDENTIAL_HEADERS = ['authorization', 'proxy-authorization', 'x-as-cookie'];
+/** AdSentinel's own cookie name prefixes when the bundle does not list them (an older control API). */
+export const DEFAULT_OWN_COOKIE_PREFIXES = ['as_', '__as', 'img_'];
+
+/** The `Cookie` header restricted to AdSentinel's own cookies; '' when none is left. */
+export function ownCookiesOnly(cookieHeader: string | null, prefixes: readonly string[]): string {
+  if (!cookieHeader) return '';
+  return cookieHeader.split(';').map((part) => part.trim()).filter((pair) => {
+    const eq = pair.indexOf('=');
+    if (eq <= 0) return false;
+    const name = pair.slice(0, eq);
+    return prefixes.some((prefix) => prefix && name.startsWith(prefix));
+  }).join('; ');
+}
+
 /** Hop-by-hop and Cloudflare-internal headers a relayed request must not carry over. */
 const DROP_REQUEST_HEADERS = ['host', 'cf-connecting-ip', 'cf-ray', 'cf-visitor', 'cf-ipcountry', 'cf-worker', 'cf-ew-via', 'x-forwarded-proto', 'x-forwarded-for', 'x-real-ip', 'content-length', 'connection', 'keep-alive', 'transfer-encoding'];
+
+/** `pathname` is one of `paths` (an entry ending with `/` is a prefix, else an exact path). */
+export function matchesPathList(pathname: string, paths: readonly string[] | undefined): boolean {
+  return (paths ?? []).some((p) => (p.endsWith('/') ? pathname.startsWith(p) : pathname === p));
+}
+
+/** The request carries one of `names` as a cookie. */
+export function hasAnyCookie(cookieHeader: string | null, names: readonly string[] | undefined): boolean {
+  if (!cookieHeader || !names || names.length === 0) return false;
+  const present = new Set(cookieHeader.split(';').map((pair) => pair.trim().split('=')[0]));
+  return names.some((name) => name && present.has(name));
+}
 
 /** True when the path is ours: first segment in `routePrefixes`, or one of `ownPaths`. Same test as every adapter. */
 export const isOurPath = isOwnPath;
@@ -61,14 +97,19 @@ export async function signEdge(apiKey: string, fields: { ts: string; host: strin
  * site `servingHost` is the publisher's own host, i.e. this edge), plus the
  * signed visitor headers.
  */
-export async function buildRelayRequest(request: Request, _bundle: Pick<EdgeBundle, 'servingHost'>, settings: EdgeSettings, now: number = Date.now()): Promise<Request> {
+export async function buildRelayRequest(request: Request, bundle: Pick<EdgeBundle, 'servingHost' | 'ownCookiePrefixes'>, settings: EdgeSettings, now: number = Date.now()): Promise<Request> {
   const url = new URL(request.url);
   const siteHost = settings.siteHost || url.host;
   const target = new URL(url.pathname + url.search, settings.controlOrigin);
   const headers = new Headers();
   request.headers.forEach((value, name) => {
-    if (!DROP_REQUEST_HEADERS.includes(name.toLowerCase())) headers.set(name, value);
+    const lower = name.toLowerCase();
+    if (DROP_REQUEST_HEADERS.includes(lower) || CREDENTIAL_HEADERS.includes(lower) || lower === 'cookie') return;
+    headers.set(name, value);
   });
+  // Only AdSentinel's own cookies travel: the site's (sign-in, session, preferences) stay on its domain.
+  const ownCookies = ownCookiesOnly(request.headers.get('cookie'), bundle.ownCookiePrefixes ?? DEFAULT_OWN_COOKIE_PREFIXES);
+  if (ownCookies) headers.set('cookie', ownCookies);
   const ip = request.headers.get('cf-connecting-ip') || '';
   const country = ((request as { cf?: { country?: string } }).cf?.country || request.headers.get('cf-ipcountry') || '').toUpperCase();
   const ts = String(now);
@@ -95,44 +136,83 @@ export function bundleCacheKey(settings: EdgeSettings, siteHost: string): string
 
 export interface BundleSource {
   fetch: typeof fetch;
+  /**
+   * The Cloudflare `Cache`, for the Worker entry only. A Snippet must NOT get it: on a Pro plan a
+   * Snippet has 2 subrequests, and `match` + the bundle fetch + `put` + the page fetch made 4, so every
+   * bundle refresh answered the visitor 503.
+   */
   cache?: Cache;
 }
 
+/** After a failed refresh with nothing to serve, how long before asking again (ms). */
+const RETRY_AFTER_MS = 60_000;
+/** The bundle request never holds a page longer than this (ms). */
+const BUNDLE_TIMEOUT_MS = 1_000;
+
 /**
- * The bundle for a site: the cached copy while fresh, else fetched with the
- * credentials and cached for its TTL; on any failure the stale copy if there
- * is one, else null (fail-open). One subrequest on a miss, none on a hit.
+ * The bundles this isolate already holds, by cache key: the first layer, free (no subrequest).
+ * `failedAt` throttles retries when there is no copy at all.
+ */
+const MEMORY = new Map<string, { bundle: EdgeBundle | null; cachedAt: number; failedAt?: number }>();
+
+/** Test hook: forget the in-memory layer. */
+export function resetBundleMemory(): void {
+  MEMORY.clear();
+}
+
+/**
+ * The bundle for a site: the in-memory copy while fresh, then (Worker only) the Cloudflare `Cache`
+ * copy, else fetched with the credentials (1 s timeout); on any failure the stale copy if there is
+ * one, else null (fail-open), and no new attempt for 60 s. A Snippet therefore spends at most ONE
+ * subrequest here, and the page fetch is the second.
  */
 export async function loadBundle(settings: EdgeSettings, siteHost: string, source: BundleSource): Promise<EdgeBundle | null> {
   const key = bundleCacheKey(settings, siteHost);
-  let stale: EdgeBundle | null = null;
-  try {
-    const cached = await source.cache?.match(key);
-    if (cached) {
-      const body = (await cached.json()) as EdgeBundle & { cachedAt?: number };
-      const age = Date.now() - (body.cachedAt || 0);
-      if (age < (body.ttlSeconds || DEFAULT_TTL_SECONDS) * 1000) return body;
-      stale = body;
+  const now = Date.now();
+  const held = MEMORY.get(key);
+  let stale: EdgeBundle | null = held?.bundle ?? null;
+  if (held?.bundle && now - held.cachedAt < (held.bundle.ttlSeconds || DEFAULT_TTL_SECONDS) * 1000) return held.bundle;
+  if (held?.failedAt !== undefined && now - held.failedAt < RETRY_AFTER_MS) return stale;
+  if (source.cache) {
+    try {
+      const cached = await source.cache.match(key);
+      if (cached) {
+        const body = (await cached.json()) as EdgeBundle & { cachedAt?: number };
+        const cachedAt = body.cachedAt || 0;
+        if (now - cachedAt < (body.ttlSeconds || DEFAULT_TTL_SECONDS) * 1000) {
+          MEMORY.set(key, { bundle: body, cachedAt });
+          return body;
+        }
+        stale = body;
+      }
+    } catch {
+      /* a corrupt cache entry counts as a miss */
     }
-  } catch {
-    /* a corrupt cache entry counts as a miss */
   }
+  const failed = (): EdgeBundle | null => {
+    MEMORY.set(key, { bundle: stale, cachedAt: held?.cachedAt ?? 0, failedAt: now });
+    return stale;
+  };
   const bundle = await fetchEdgeBundle({
     controlOrigin: settings.controlOrigin,
     apiId: settings.apiId,
     apiKey: settings.apiKey,
     siteHost,
     fetchImpl: source.fetch,
+    timeoutMs: BUNDLE_TIMEOUT_MS,
   });
-  // Network error, non-2xx, malformed body: `fetchEdgeBundle` returned null, serve the stale copy if any.
-  if (!bundle) return stale;
-  const ttl = bundle.ttlSeconds || DEFAULT_TTL_SECONDS;
-  try {
-    // Kept 24 h so a control-plane outage serves the last good bundle (stale), never nothing.
-    const entry = new Response(JSON.stringify({ ...bundle, cachedAt: Date.now() }), { headers: { 'content-type': 'application/json', 'cache-control': `public, max-age=${Math.max(ttl, 86_400)}` } });
-    await source.cache?.put(key, entry);
-  } catch {
-    /* cache full or unavailable */
+  // Network error, timeout, non-2xx, malformed body: `fetchEdgeBundle` returned null, serve the stale copy if any.
+  if (!bundle) return failed();
+  MEMORY.set(key, { bundle, cachedAt: now });
+  if (source.cache) {
+    const ttl = bundle.ttlSeconds || DEFAULT_TTL_SECONDS;
+    try {
+      // Kept 24 h so a control-plane outage serves the last good bundle (stale), never nothing.
+      const entry = new Response(JSON.stringify({ ...bundle, cachedAt: now }), { headers: { 'content-type': 'application/json', 'cache-control': `public, max-age=${Math.max(ttl, 86_400)}` } });
+      await source.cache.put(key, entry);
+    } catch {
+      /* cache full or unavailable */
+    }
   }
   return bundle;
 }
@@ -175,12 +255,17 @@ export async function handleEdgeRequest(request: Request, settings: EdgeSettings
     const siteHost = settings.siteHost || url.host;
     const bundle = await loadBundle(settings, siteHost, runtime);
     if (!bundle) return passThrough();
-    if (isOurPath(url.pathname, bundle)) {
+    // Relay only for a custom-domain (first-party) site: there the ad stack's requests come to this
+    // domain. A hosted site sends them to the shared serving domains, so a request here on a path that
+    // looks like AdSentinel's (`/health`, `/resources`, …) is the site's own and must reach its origin.
+    // A path the site excludes is never relayed either.
+    if (bundle.mode === 'first-party' && isOurPath(url.pathname, bundle) && !matchesPathList(url.pathname, bundle.excludePaths)) {
       const relayed = await buildRelayRequest(request, bundle, settings);
       return relayResponse(await runtime.fetch(relayed));
     }
     const response = await passThrough();
     if (!bundle.active || !bundle.tags || request.method !== 'GET' || !runtime.rewriter) return response;
+    if (hasAnyCookie(request.headers.get('cookie'), bundle.skipTagCookies)) return response;
     return injectTags(response, bundle.tags, runtime.rewriter);
   } catch {
     return passThrough();

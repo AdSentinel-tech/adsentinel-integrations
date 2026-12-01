@@ -56,5 +56,20 @@ export const EDGE_BUNDLE_SCHEMA = {
     markerPrefix: { type: ['string', 'null'], description: 'The marker prefix the tags use, or null when inactive.' },
     tags: { type: 'string', description: 'The ready-made HTML of the two script tags, or an empty string when inactive.' },
     ttlSeconds: { type: 'integer', minimum: 1, description: 'How long the bundle may be cached, in seconds.' },
+    ownCookiePrefixes: {
+      type: 'array',
+      items: { type: 'string', minLength: 1 },
+      description: "Name prefixes of AdSentinel's own cookies on the site's domain; every other cookie stays on the site. Optional.",
+    },
+    excludePaths: {
+      type: 'array',
+      items: { type: 'string', pattern: '^/' },
+      description: 'Paths of the site never relayed: a trailing-slash entry matches by prefix, a bare one by equality. Optional.',
+    },
+    skipTagCookies: {
+      type: 'array',
+      items: { type: 'string', minLength: 1 },
+      description: 'Cookie names whose presence means no tag is injected (e.g. ad-free members). Optional.',
+    },
   },
 } as const;

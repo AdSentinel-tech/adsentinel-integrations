@@ -1,11 +1,11 @@
 /**
  * The publisher edge, exercised without the
  * Workers runtime: path matching, the relayed request and its signed visitor
- * headers, the bundle cache (fresh, stale, fail-open), the HTML injection
+ * headers, the bundle cache (memory, Cache, stale, fail-open), the HTML injection
  * through a minimal rewriter, and the whole handler's branches.
  */
-import { describe, it, expect } from 'vitest';
-import { API_ID_HEADER, API_KEY_HEADER, EDGE_HEADERS, buildRelayRequest, handleEdgeRequest, injectTags, isOurPath, loadBundle, originRequest, signEdge } from './edge.js';
+import { beforeEach, describe, it, expect, vi } from 'vitest';
+import { API_ID_HEADER, API_KEY_HEADER, DEFAULT_OWN_COOKIE_PREFIXES, EDGE_HEADERS, buildRelayRequest, handleEdgeRequest, injectTags, isOurPath, loadBundle, originRequest, ownCookiesOnly, resetBundleMemory, signEdge } from './edge.js';
 import type { EdgeBundle, EdgeSettings, HtmlRewriterLike } from './edge.js';
 
 const SETTINGS: EdgeSettings = { controlOrigin: 'https://page-kit.io', apiId: 'as_id', apiKey: 'the-key' };
@@ -57,7 +57,7 @@ describe('buildRelayRequest', () => {
   it('keeps method, path, query, body and headers; moves to the serving host; signs the visitor', async () => {
     const request = new Request('https://www.pub.example/qvarcts/a/b?x=1', {
       method: 'POST', body: 'payload',
-      headers: { 'content-type': 'text/plain', cookie: 'a=b', 'cf-connecting-ip': '203.0.113.9', 'cf-ipcountry': 'fr', host: 'www.pub.example', 'cf-ray': 'r', 'x-forwarded-for': '1.1.1.1' },
+      headers: { 'content-type': 'text/plain', cookie: 'a=b', authorization: 'Bearer site-token', 'cf-connecting-ip': '203.0.113.9', 'cf-ipcountry': 'fr', host: 'www.pub.example', 'cf-ray': 'r', 'x-forwarded-for': '1.1.1.1' },
     });
     const relayed = await buildRelayRequest(request, BUNDLE, SETTINGS, 1_700_000_000_000);
     expect(relayed.url).toBe('https://page-kit.io/qvarcts/a/b?x=1');
@@ -65,7 +65,9 @@ describe('buildRelayRequest', () => {
     expect((await buildRelayRequest(new Request('https://www.pub.example/sdk.js'), { servingHost: 'www.pub.example' }, SETTINGS)).url).toBe('https://page-kit.io/sdk.js');
     expect(relayed.method).toBe('POST');
     expect(await relayed.text()).toBe('payload');
-    expect(relayed.headers.get('cookie')).toBe('a=b');
+    // The site's cookie and its Authorization never leave the edge.
+    expect(relayed.headers.get('cookie')).toBeNull();
+    expect(relayed.headers.get('authorization')).toBeNull();
     expect(relayed.headers.get('content-type')).toBe('text/plain');
     expect(relayed.headers.get('cf-ray')).toBeNull();
     expect(relayed.headers.get('x-forwarded-for')).toBeNull();
@@ -77,11 +79,39 @@ describe('buildRelayRequest', () => {
     expect(relayed.redirect).toBe('manual');
   });
 
+  it('only AdSentinel\'s own cookies travel: the site\'s sign-in, session and preference cookies stay', async () => {
+    const request = new Request('https://www.pub.example/qvarcts/a/b', {
+      headers: {
+        cookie: 'session=s3cr3t; as_uid=1; __as_seen=2; img_Ab12=3; wp_logged_in=x; kq9zXbE5=4; theme=dark',
+        authorization: 'Basic dXNlcjpwYXNz', 'proxy-authorization': 'Basic eA==', 'x-as-cookie': 'session=s3cr3t',
+      },
+    });
+    const relayed = await buildRelayRequest(request, { servingHost: 'www.pub.example', ownCookiePrefixes: ['as_', '__as', 'img_', 'kq9zXb'] }, SETTINGS);
+    expect(relayed.headers.get('cookie')).toBe('as_uid=1; __as_seen=2; img_Ab12=3; kq9zXbE5=4');
+    expect(relayed.headers.get('authorization')).toBeNull();
+    expect(relayed.headers.get('proxy-authorization')).toBeNull();
+    expect(relayed.headers.get('x-as-cookie')).toBeNull();
+    // A bundle from an older control API (no list): the fixed default prefixes.
+    const older = await buildRelayRequest(request, { servingHost: 'www.pub.example' }, SETTINGS);
+    expect(older.headers.get('cookie')).toBe('as_uid=1; __as_seen=2; img_Ab12=3');
+    // No own cookie left: no Cookie header at all.
+    expect((await buildRelayRequest(new Request('https://www.pub.example/sdk.js', { headers: { cookie: 'session=x' } }), BUNDLE, SETTINGS)).headers.get('cookie')).toBeNull();
+  });
+
+  it('ownCookiesOnly keeps pairs by name prefix, never by value', () => {
+    expect(ownCookiesOnly('a=as_1; as_b=2; =as_3; bad; x__as=4', DEFAULT_OWN_COOKIE_PREFIXES)).toBe('as_b=2');
+    expect(ownCookiesOnly(null, DEFAULT_OWN_COOKIE_PREFIXES)).toBe('');
+    expect(ownCookiesOnly('a=1', ['', 'b'])).toBe('');
+  });
+
   it('a GET carries no body', async () => {
     const relayed = await buildRelayRequest(new Request('https://www.pub.example/sdk.js'), BUNDLE, SETTINGS);
     expect(relayed.body).toBeNull();
   });
 });
+
+// The bundle's in-memory layer lives for the isolate: start each test without it.
+beforeEach(() => resetBundleMemory());
 
 describe('loadBundle', () => {
   it('fetches with the credentials, caches, then serves the cache without a subrequest', async () => {
@@ -108,6 +138,36 @@ describe('loadBundle', () => {
     expect(await loadBundle(SETTINGS, 'other.example', { fetch: failing, cache })).toBeNull();
     const throwing = (async () => { throw new Error('down'); }) as unknown as typeof fetch;
     expect(await loadBundle(SETTINGS, 'other.example', { fetch: throwing, cache })).toBeNull();
+  });
+
+  it('Snippet (no Cache API): ONE subrequest per TTL, from the isolate memory, never Cache API calls (Pro plan = 2 subrequests)', async () => {
+    let calls = 0;
+    const fetcher = (async () => { calls++; return new Response(JSON.stringify(BUNDLE)); }) as typeof fetch;
+    for (let i = 0; i < 5; i++) expect(await loadBundle(SETTINGS, 'www.pub.example', { fetch: fetcher })).toMatchObject({ generation: 3 });
+    expect(calls).toBe(1);
+  });
+
+  it('a failed refresh with nothing held is not retried for 60 s (no subrequest per page), then is', async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const failing = (async () => { calls++; return new Response('nope', { status: 503 }); }) as typeof fetch;
+      expect(await loadBundle(SETTINGS, 'www.pub.example', { fetch: failing })).toBeNull();
+      expect(await loadBundle(SETTINGS, 'www.pub.example', { fetch: failing })).toBeNull();
+      expect(calls).toBe(1);
+      vi.advanceTimersByTime(61_000);
+      await loadBundle(SETTINGS, 'www.pub.example', { fetch: failing });
+      expect(calls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('the settings request carries a timeout signal', async () => {
+    let signal: AbortSignal | undefined;
+    const fetcher = (async (_input: RequestInfo | URL, init?: RequestInit) => { signal = init?.signal ?? undefined; return new Response(JSON.stringify(BUNDLE)); }) as typeof fetch;
+    await loadBundle(SETTINGS, 'www.pub.example', { fetch: fetcher });
+    expect(signal).toBeInstanceOf(AbortSignal);
   });
 
   it('a malformed bundle is refused', async () => {
@@ -160,6 +220,29 @@ describe('handleEdgeRequest', () => {
     const { rt } = runtime({ ...BUNDLE, active: false, tags: '' }, page);
     expect(await (await handleEdgeRequest(new Request('https://www.pub.example/'), SETTINGS, rt)).text()).toBe('<head></head>');
     expect(await (await handleEdgeRequest(new Request('https://www.pub.example/sdk.js'), SETTINGS, rt)).text()).toBe('relayed:/sdk.js');
+  });
+
+  it('hosted site: nothing is relayed, a path that looks like ours is the site\'s own and reaches its origin', async () => {
+    const { seen, rt } = runtime({ ...BUNDLE, mode: 'hosted' }, (r) => new Response('origin:' + new URL(r.url).pathname));
+    for (const path of ['/health', '/resources', '/fonts/a.woff2', '/sdk.js', '/qvarcts/a/b']) {
+      expect(await (await handleEdgeRequest(new Request('https://www.pub.example' + path, { headers: { cookie: 'session=s3cr3t' } }), SETTINGS, rt)).text()).toBe('origin:' + path);
+    }
+    expect(seen.some((r) => r.url.startsWith('https://page-kit.io/') && !r.url.includes('/plugin-support/'))).toBe(false);
+  });
+
+  it('excludePaths: a path of the site that looks like ours is never relayed', async () => {
+    const { seen, rt } = runtime({ ...BUNDLE, ownPaths: [...BUNDLE.ownPaths, '/resources'], excludePaths: ['/resources', '/sdk.js'] }, (r) => new Response('origin:' + new URL(r.url).pathname));
+    expect(await (await handleEdgeRequest(new Request('https://www.pub.example/resources'), SETTINGS, rt)).text()).toBe('origin:/resources');
+    expect(await (await handleEdgeRequest(new Request('https://www.pub.example/sdk.js'), SETTINGS, rt)).text()).toBe('origin:/sdk.js');
+    // Everything else of ours is still relayed.
+    expect(await (await handleEdgeRequest(new Request('https://www.pub.example/qvarcts/a/b'), SETTINGS, rt)).text()).toBe('relayed:/qvarcts/a/b');
+    expect(seen.some((r) => r.url === 'https://page-kit.io/resources')).toBe(false);
+  });
+
+  it('skipTagCookies: an ad-free member gets the page without tags; others get them', async () => {
+    const { rt } = runtime({ ...BUNDLE, skipTagCookies: ['member_adfree'] }, page);
+    expect(await (await handleEdgeRequest(new Request('https://www.pub.example/', { headers: { cookie: 'theme=dark; member_adfree=1' } }), SETTINGS, rt)).text()).toBe('<head></head>');
+    expect(await (await handleEdgeRequest(new Request('https://www.pub.example/', { headers: { cookie: 'theme=dark' } }), SETTINGS, rt)).text()).toBe(BUNDLE.tags + '<head></head>');
   });
 
   it('no bundle (control plane down, bad credentials): the site is served as if we did not exist', async () => {

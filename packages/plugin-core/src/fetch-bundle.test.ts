@@ -62,6 +62,23 @@ describe('fetchEdgeBundle', () => {
     expect(bundle).toEqual(BUNDLE);
   });
 
+  it('aborts after timeoutMs when set, and sends no signal otherwise', async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse(BUNDLE)) as unknown as typeof fetch;
+    await fetchEdgeBundle({ ...SETTINGS, fetchImpl, timeoutMs: 1_000 });
+    await fetchEdgeBundle({ ...SETTINGS, fetchImpl });
+    const calls = (fetchImpl as unknown as ReturnType<typeof vi.fn>).mock.calls as Array<[string, RequestInit]>;
+    expect(calls[0][1].signal).toBeInstanceOf(AbortSignal);
+    expect(calls[1][1].signal).toBeUndefined();
+  });
+
+  it('a request that times out is a failure: null (fail-open)', async () => {
+    const fetchImpl = ((_url: string, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+      })) as unknown as typeof fetch;
+    expect(await fetchEdgeBundle({ ...SETTINGS, fetchImpl, timeoutMs: 20 })).toBeNull();
+  });
+
   it('returns null on a network error (fail-open)', async () => {
     const fetchImpl = (async () => {
       throw new Error('ECONNREFUSED');
