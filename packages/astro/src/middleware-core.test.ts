@@ -97,4 +97,32 @@ describe('createAdSentinelMiddleware', () => {
     const response = await run(settingsWith(fetchReturning(bundle())), htmlNext('<html><body>no head</body></html>'));
     expect(await response.text()).toBe('<html><body>no head</body></html>');
   });
+
+  it('applies the shared caching rule: stops injecting old tags after a 403, and after 1 h of outage', async () => {
+    const PLAIN = '<html><head><title>Hi</title></head><body>x</body></html>';
+    let clock = 1_000;
+    let answer: () => Response = () => jsonResponse(bundle());
+    const fetchImpl = vi.fn(async () => answer()) as unknown as typeof fetch;
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    const rejected = createAdSentinelMiddleware(settingsWith(fetchImpl), { now: () => clock });
+    expect(await ((await rejected(CONTEXT, htmlNext())) as Response).text()).toContain(TAGS);
+    clock += 301_000;
+    answer = () => jsonResponse({ error: 'unauthorized' }, 403);
+    await rejected(CONTEXT, htmlNext()); // stale served, refresh rejected
+    await flush();
+    expect(await ((await rejected(CONTEXT, htmlNext())) as Response).text()).toBe(PLAIN);
+
+    clock = 1_000;
+    answer = () => jsonResponse(bundle());
+    const outage = createAdSentinelMiddleware(settingsWith(fetchImpl), { now: () => clock });
+    expect(await ((await outage(CONTEXT, htmlNext())) as Response).text()).toContain(TAGS);
+    answer = () => jsonResponse({ error: 'boom' }, 503);
+    clock += 1_800_000;
+    expect(await ((await outage(CONTEXT, htmlNext())) as Response).text()).toContain(TAGS);
+    await flush();
+    clock += 1_801_000;
+    expect(await ((await outage(CONTEXT, htmlNext())) as Response).text()).toBe(PLAIN);
+  });
 });
+

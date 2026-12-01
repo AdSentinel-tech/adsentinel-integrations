@@ -2,8 +2,10 @@
 //
 // Runs as a Snippet (`snippet.ts`, settings baked at build) or a Worker (`worker.ts`, settings from env).
 // It fetches the site's edge bundle from the control API (the generation, the serving host, the path
-// sets, the tags) through `@adsentinel/plugin-core` and keeps it for its TTL in the isolate's memory
-// (plus the Cloudflare `Cache` for the Worker entry only), then:
+// sets, the tags) through `@adsentinel/plugin-core` and keeps it for its TTL (at most 900 s) in the
+// isolate's memory (plus the Cloudflare `Cache` for the Worker entry only); during a control-plane
+// failure the last good bundle serves for at most 1 h after it was fetched, a 401/403/404 drops it at
+// once, and a failed fetch is not retried for 60 s. Then:
 //   - for a custom-domain (first-party) site only, relays to the control origin every request whose path
 //     belongs to AdSentinel (a route prefix as its first segment, or one of the own endpoint paths) and
 //     that the site does not exclude, with the visitor's host, IP and country in signed `x-as-edge-*`
@@ -15,7 +17,7 @@
 // Fail-open everywhere: without a bundle (control API down, bad credentials) the site is served as if
 // AdSentinel did not exist. A thrown exception in a Snippet is a 1101 for the visitor, so nothing here
 // throws out.
-import { DEFAULT_TTL_SECONDS, edgeBundleUrl, fetchEdgeBundle, isOwnPath } from '@adsentinel/plugin-core';
+import { FALLBACK_MAX_AGE_SECONDS, edgeBundleUrl, fetchEdgeBundleResult, isBundleFresh, isFallbackUsable, isOwnPath, isRetryBackedOff } from '@adsentinel/plugin-core';
 import type { EdgeBundle } from '@adsentinel/plugin-core';
 
 export { API_ID_HEADER, API_KEY_HEADER, BUNDLE_PATH } from '@adsentinel/plugin-core';
@@ -144,56 +146,68 @@ export interface BundleSource {
   cache?: Cache;
 }
 
-/** After a failed refresh with nothing to serve, how long before asking again (ms). */
-const RETRY_AFTER_MS = 60_000;
 /** The bundle request never holds a page longer than this (ms). */
 const BUNDLE_TIMEOUT_MS = 1_000;
 
+/** A bundle with the time it was fetched from the control API (ms). */
+interface HeldBundle {
+  bundle: EdgeBundle | null;
+  cachedAt: number;
+  /** When the last fetch failed or was rejected: no new attempt for 60 s. */
+  failedAt?: number;
+}
+
 /**
  * The bundles this isolate already holds, by cache key: the first layer, free (no subrequest).
- * `failedAt` throttles retries when there is no copy at all.
+ * `failedAt` throttles retries after a failure, with or without a copy to serve.
  */
-const MEMORY = new Map<string, { bundle: EdgeBundle | null; cachedAt: number; failedAt?: number }>();
+const MEMORY = new Map<string, HeldBundle>();
 
 /** Test hook: forget the in-memory layer. */
 export function resetBundleMemory(): void {
   MEMORY.clear();
 }
 
+/** The copy that may still be served as a fallback (fetched less than 1 h ago), else null. */
+function usableFallback(held: HeldBundle | undefined, now: number): EdgeBundle | null {
+  return held?.bundle && isFallbackUsable(held.cachedAt, now) ? held.bundle : null;
+}
+
 /**
- * The bundle for a site: the in-memory copy while fresh, then (Worker only) the Cloudflare `Cache`
- * copy, else fetched with the credentials (1 s timeout); on any failure the stale copy if there is
- * one, else null (fail-open), and no new attempt for 60 s. A Snippet therefore spends at most ONE
- * subrequest here, and the page fetch is the second.
+ * The bundle for a site, following the shared caching rule of `@adsentinel/plugin-core`:
+ *   - the in-memory copy while fresh (`ttlSeconds`, at most 900 s), then (Worker only) the
+ *     Cloudflare `Cache` copy, else fetched with the credentials (1 s timeout);
+ *   - on a transient failure (network, timeout, 5xx, malformed body), the last good copy while it is
+ *     less than 1 h old, else null (fail-open: no tags);
+ *   - on a 401/403/404 (bad credentials, unknown host, site removed), null at once: the copy is dropped
+ *     from memory and from the `Cache`;
+ *   - after a failure or a rejection, no new attempt for 60 s.
+ * A Snippet therefore spends at most ONE subrequest here, and the page fetch is the second.
  */
 export async function loadBundle(settings: EdgeSettings, siteHost: string, source: BundleSource): Promise<EdgeBundle | null> {
   const key = bundleCacheKey(settings, siteHost);
   const now = Date.now();
-  const held = MEMORY.get(key);
-  let stale: EdgeBundle | null = held?.bundle ?? null;
-  if (held?.bundle && now - held.cachedAt < (held.bundle.ttlSeconds || DEFAULT_TTL_SECONDS) * 1000) return held.bundle;
-  if (held?.failedAt !== undefined && now - held.failedAt < RETRY_AFTER_MS) return stale;
+  let held = MEMORY.get(key);
+  if (held?.bundle && isBundleFresh(held.bundle, held.cachedAt, now)) return held.bundle;
+  if (isRetryBackedOff(held?.failedAt, now)) return usableFallback(held, now);
   if (source.cache) {
     try {
       const cached = await source.cache.match(key);
       if (cached) {
         const body = (await cached.json()) as EdgeBundle & { cachedAt?: number };
         const cachedAt = body.cachedAt || 0;
-        if (now - cachedAt < (body.ttlSeconds || DEFAULT_TTL_SECONDS) * 1000) {
+        if (isBundleFresh(body, cachedAt, now)) {
           MEMORY.set(key, { bundle: body, cachedAt });
           return body;
         }
-        stale = body;
+        // An older copy than the one in memory never replaces it.
+        if (!held?.bundle || cachedAt > held.cachedAt) held = { bundle: body, cachedAt };
       }
     } catch {
       /* a corrupt cache entry counts as a miss */
     }
   }
-  const failed = (): EdgeBundle | null => {
-    MEMORY.set(key, { bundle: stale, cachedAt: held?.cachedAt ?? 0, failedAt: now });
-    return stale;
-  };
-  const bundle = await fetchEdgeBundle({
+  const result = await fetchEdgeBundleResult({
     controlOrigin: settings.controlOrigin,
     apiId: settings.apiId,
     apiKey: settings.apiKey,
@@ -201,14 +215,30 @@ export async function loadBundle(settings: EdgeSettings, siteHost: string, sourc
     fetchImpl: source.fetch,
     timeoutMs: BUNDLE_TIMEOUT_MS,
   });
-  // Network error, timeout, non-2xx, malformed body: `fetchEdgeBundle` returned null, serve the stale copy if any.
-  if (!bundle) return failed();
+  if (result.outcome === 'rejected') {
+    // The control API no longer serves this site: never serve its old tags again.
+    MEMORY.set(key, { bundle: null, cachedAt: 0, failedAt: now });
+    if (source.cache) {
+      try {
+        await source.cache.delete(key);
+      } catch {
+        /* cache unavailable: the entry expires within the hour anyway */
+      }
+    }
+    return null;
+  }
+  if (result.outcome === 'failed') {
+    // Network error, timeout, 5xx, malformed body: the last good copy while it is less than 1 h old.
+    const fallback = usableFallback(held, now);
+    MEMORY.set(key, { bundle: fallback, cachedAt: fallback ? (held?.cachedAt ?? 0) : 0, failedAt: now });
+    return fallback;
+  }
+  const bundle = result.bundle;
   MEMORY.set(key, { bundle, cachedAt: now });
   if (source.cache) {
-    const ttl = bundle.ttlSeconds || DEFAULT_TTL_SECONDS;
     try {
-      // Kept 24 h so a control-plane outage serves the last good bundle (stale), never nothing.
-      const entry = new Response(JSON.stringify({ ...bundle, cachedAt: now }), { headers: { 'content-type': 'application/json', 'cache-control': `public, max-age=${Math.max(ttl, 86_400)}` } });
+      // Kept 1 h: the longest the last good bundle may be served during a control-plane outage.
+      const entry = new Response(JSON.stringify({ ...bundle, cachedAt: now }), { headers: { 'content-type': 'application/json', 'cache-control': `public, max-age=${FALLBACK_MAX_AGE_SECONDS}` } });
       await source.cache.put(key, entry);
     } catch {
       /* cache full or unavailable */

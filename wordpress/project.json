@@ -9,6 +9,12 @@
       "inputs": ["{projectRoot}/**/*", "{workspaceRoot}/tools/wordpress-plugin.mjs"],
       "cache": true
     },
+    "test": {
+      "command": "node tools/wordpress-plugin.mjs test",
+      "options": { "cwd": "{workspaceRoot}" },
+      "inputs": ["{projectRoot}/**/*", "{workspaceRoot}/tools/wordpress-plugin.mjs"],
+      "cache": true
+    },
     "package": {
       "command": "node tools/wordpress-plugin.mjs package",
       "options": { "cwd": "{workspaceRoot}" },

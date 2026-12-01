@@ -3,7 +3,7 @@
  * Plugin Name:       AdSentinel
  * Plugin URI:        https://page-kit.io/
  * Description:       Dynamically injects the site's two AdSentinel serving tags into the top of every page's <head>, fetched from the AdSentinel control API with the site's credentials, cached, and fail-open.
- * Version:           1.0.1
+ * Version:           1.0.2
  * Requires at least: 5.5
  * Requires PHP:      7.4
  * Author:            AdSentinel
@@ -14,9 +14,10 @@
  *
  * Same behaviour as the other AdSentinel integrations (see @adsentinel/plugin-core
  * and @adsentinel/cloudflare in this repository): it fetches the site's serving tags from the control API's GET
- * /plugin-support/get-script-js endpoint, caches them for ~300s, injects them
- * at the start of <head>, and fails open — a control-plane outage, bad
- * credentials, or a liveness-blocked site never breaks or blocks the page.
+ * /plugin-support/get-script-js endpoint, caches them for the response's max-age
+ * (300 s by default, never more than 900 s), injects them at the start of
+ * <head>, and fails open — a control-plane outage, bad credentials, or a
+ * liveness-blocked site never breaks or blocks the page.
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -39,18 +40,25 @@ define( 'ADSENTINEL_OPTION_CONTROL_ORIGIN', 'adsentinel_control_origin' );
 define( 'ADSENTINEL_OPTION_API_ID', 'adsentinel_api_id' );
 define( 'ADSENTINEL_OPTION_API_KEY', 'adsentinel_api_key' );
 
-/** Transient keys: the fresh (short-lived) copy and the stale (fail-open) backup. */
+/**
+ * Transient keys: the fresh (short-lived) copy, and the last good copy kept as
+ * the fail-open fallback (with the time it was fetched).
+ */
 define( 'ADSENTINEL_TRANSIENT_FRESH', 'adsentinel_tags_fresh' );
 define( 'ADSENTINEL_TRANSIENT_STALE', 'adsentinel_tags_stale' );
 
-/** Fresh cache lifetime in seconds — the control API's own max-age=300. */
+/** Fresh cache lifetime when the response states none, in seconds (the control API's own max-age=300). */
 define( 'ADSENTINEL_CACHE_TTL', 300 );
 
+/** The longest the tags are ever cached as fresh, whatever max-age the response sends. */
+define( 'ADSENTINEL_MAX_CACHE_TTL', 900 );
+
 /**
- * How long the stale backup is kept, so a control-plane outage keeps serving
- * the last good tags (the Cloudflare edge in @adsentinel/cloudflare keeps the bundle 24h for the same reason).
+ * How long after it was fetched the last good copy may still be served while
+ * the control API fails (outage, timeout, 5xx); after that, nothing is injected.
+ * Same rule as FALLBACK_MAX_AGE_SECONDS in @adsentinel/plugin-core.
  */
-define( 'ADSENTINEL_STALE_TTL', DAY_IN_SECONDS );
+define( 'ADSENTINEL_STALE_TTL', HOUR_IN_SECONDS );
 
 /**
  * After a failed fetch, how long the plugin waits before asking the control API again. Without it a
@@ -104,19 +112,43 @@ function adsentinel_credentials() {
 }
 
 /**
+ * The fresh-cache lifetime a response asks for: its Cache-Control max-age,
+ * ADSENTINEL_CACHE_TTL when absent or invalid, never more than ADSENTINEL_MAX_CACHE_TTL.
+ *
+ * @param string $cache_control The response's Cache-Control header ('' when absent).
+ * @return int Seconds.
+ */
+function adsentinel_ttl_from_cache_control( $cache_control ) {
+	$ttl = ADSENTINEL_CACHE_TTL;
+	if ( preg_match( '/(?:^|[\s,])max-age\s*=\s*"?(\d+)"?/i', (string) $cache_control, $match ) ) {
+		$max_age = (int) $match[1];
+		if ( $max_age > 0 ) {
+			$ttl = $max_age;
+		}
+	}
+	return min( $ttl, ADSENTINEL_MAX_CACHE_TTL );
+}
+
+/**
  * Fetch the two serving tags from the control API.
  *
- * Returns the HTML string on success (which may be an empty HTML comment when
- * the site's recovery is liveness-blocked — that is a valid success, not an
- * error), or null on any failure (network error, non-2xx status).
+ * The result is one of:
+ *   - array( 'outcome' => 'ok', 'html' => string, 'ttl' => int ): the tags HTML
+ *     (an empty HTML comment when the site's recovery is liveness-blocked is a
+ *     valid success) and the fresh lifetime from the response's max-age;
+ *   - array( 'outcome' => 'rejected' ): 401/403/404 (wrong credentials, unknown
+ *     host, site removed), or no credentials / host configured: the last good
+ *     copy must be dropped;
+ *   - array( 'outcome' => 'failed' ): any other failure (network error,
+ *     timeout, other non-2xx): the last good copy may still serve.
  *
- * @return string|null
+ * @return array
  */
 function adsentinel_fetch_tags() {
 	$credentials = adsentinel_credentials();
 	$host        = adsentinel_site_host();
 	if ( null === $credentials || '' === $host ) {
-		return null;
+		return array( 'outcome' => 'rejected' );
 	}
 
 	$url = adsentinel_control_origin() . ADSENTINEL_SCRIPT_PATH . '?host=' . rawurlencode( $host );
@@ -134,26 +166,58 @@ function adsentinel_fetch_tags() {
 	);
 
 	if ( is_wp_error( $response ) ) {
-		return null;
+		return array( 'outcome' => 'failed' );
 	}
 
 	$code = (int) wp_remote_retrieve_response_code( $response );
+	if ( in_array( $code, array( 401, 403, 404 ), true ) ) {
+		return array( 'outcome' => 'rejected' );
+	}
 	if ( $code < 200 || $code >= 300 ) {
-		// 403/404 (unknown host / unauthorized) and any 5xx fall through to the
-		// stale backup; an unconfigured site therefore simply serves nothing.
-		return null;
+		return array( 'outcome' => 'failed' );
 	}
 
 	// The body is the serving-tags HTML (text/html); an empty string is valid.
-	return (string) wp_remote_retrieve_body( $response );
+	return array(
+		'outcome' => 'ok',
+		'html'    => (string) wp_remote_retrieve_body( $response ),
+		'ttl'     => adsentinel_ttl_from_cache_control( (string) wp_remote_retrieve_header( $response, 'cache-control' ) ),
+	);
 }
 
 /**
- * The serving-tags HTML to inject: the fresh cached copy while it lasts, else a
- * fresh fetch (cached on success), else the stale backup, else an empty string.
+ * The last good copy when it may still be served as a fallback (fetched less
+ * than ADSENTINEL_STALE_TTL ago), with the seconds it has left; null otherwise.
  *
- * Mirrors loadBundle() in @adsentinel/cloudflare: one network call per TTL, and on failure the
- * last good value is served stale rather than nothing (fail-open).
+ * @return array{html:string,remaining:int}|null
+ */
+function adsentinel_usable_fallback() {
+	$stale = get_transient( ADSENTINEL_TRANSIENT_STALE );
+	// 1.0.1 and earlier stored a bare string with no fetch time: its age is unknown, never serve it.
+	if ( ! is_array( $stale ) || ! isset( $stale['html'], $stale['fetched_at'] ) ) {
+		return null;
+	}
+	$remaining = (int) $stale['fetched_at'] + ADSENTINEL_STALE_TTL - time();
+	if ( $remaining <= 0 ) {
+		return null;
+	}
+	return array(
+		'html'      => (string) $stale['html'],
+		'remaining' => $remaining,
+	);
+}
+
+/**
+ * The serving-tags HTML to inject, following the rule every AdSentinel
+ * integration shares (createBundleCache in @adsentinel/plugin-core, loadBundle
+ * in @adsentinel/cloudflare):
+ *   - the fresh cached copy while it lasts (the response's max-age, 300 s by
+ *     default, never more than 900 s);
+ *   - else one fetch, cached on success;
+ *   - on a transient failure, the last good copy for at most 1 hour after it
+ *     was fetched, else nothing;
+ *   - on 401/403/404, nothing, and the last good copy is dropped;
+ *   - after a failure or a rejection, no new request for 60 s.
  *
  * @return string
  */
@@ -163,19 +227,37 @@ function adsentinel_get_tags_html() {
 		return (string) $fresh;
 	}
 
-	$tags = adsentinel_fetch_tags();
-	if ( null !== $tags ) {
-		// Cache the fresh copy for its TTL and refresh the long-lived backup.
-		set_transient( ADSENTINEL_TRANSIENT_FRESH, $tags, ADSENTINEL_CACHE_TTL );
-		set_transient( ADSENTINEL_TRANSIENT_STALE, $tags, ADSENTINEL_STALE_TTL );
-		return $tags;
+	$result = adsentinel_fetch_tags();
+	if ( 'ok' === $result['outcome'] ) {
+		// Cache the fresh copy for its TTL and keep it as the fallback for one hour.
+		set_transient( ADSENTINEL_TRANSIENT_FRESH, $result['html'], $result['ttl'] );
+		set_transient(
+			ADSENTINEL_TRANSIENT_STALE,
+			array(
+				'html'       => $result['html'],
+				'fetched_at' => time(),
+			),
+			ADSENTINEL_STALE_TTL
+		);
+		return $result['html'];
 	}
 
-	// Failure: serve the stale backup (or nothing), and keep serving it as the
-	// "fresh" copy for ADSENTINEL_RETRY_AFTER so the next renders do not retry.
-	$stale = get_transient( ADSENTINEL_TRANSIENT_STALE );
-	$html  = false !== $stale ? (string) $stale : '';
-	set_transient( ADSENTINEL_TRANSIENT_FRESH, $html, ADSENTINEL_RETRY_AFTER );
+	$html     = '';
+	$back_off = ADSENTINEL_RETRY_AFTER;
+	if ( 'rejected' === $result['outcome'] ) {
+		// Wrong credentials, unknown host, site removed: never serve the old tags again.
+		delete_transient( ADSENTINEL_TRANSIENT_STALE );
+	} else {
+		$fallback = adsentinel_usable_fallback();
+		if ( null !== $fallback ) {
+			$html = $fallback['html'];
+			// The back-off never stretches the fallback past its hour.
+			$back_off = max( 1, min( ADSENTINEL_RETRY_AFTER, $fallback['remaining'] ) );
+		}
+	}
+
+	// Serve it (or nothing) as the "fresh" copy during the back-off, so the next renders do not retry.
+	set_transient( ADSENTINEL_TRANSIENT_FRESH, $html, $back_off );
 	return $html;
 }
 

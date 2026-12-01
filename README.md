@@ -161,7 +161,12 @@ adsentinel-plugin-contract: 1
 and receives an `EdgeBundle` (the serving tags, the paths AdSentinel serves, a TTL). The
 shape is versioned and published as a JSON Schema in
 [`@adsentinel/plugin-core`](packages/plugin-core) (`@adsentinel/plugin-core/edge-bundle.schema.json`).
-Responses are cached for their TTL, and a failed refresh keeps the last good bundle.
+Every runtime integration applies the same caching rule: the bundle is cached for its
+`ttlSeconds` (300 s by default, never more than 900 s); during an AdSentinel outage or
+error the last good bundle keeps serving for at most 1 hour after it was fetched, then no
+tags are injected; a 401/403/404 drops it at once; and after a failed request the control
+API is not asked again for 60 s. Build-time plugins (Vite, webpack, Astro static) bake the
+tags into the output and keep them until the next build.
 
 ## Development
 

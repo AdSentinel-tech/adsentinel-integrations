@@ -17,8 +17,20 @@ export { API_ID_HEADER, API_KEY_HEADER, BUNDLE_PATH, DEFAULT_CONTROL_ORIGIN, DEF
 export type { BundleCache, EdgeBundle, PluginSettings, ServingMode } from './types.js';
 export { CONTRACT_VERSION_HEADER, EDGE_BUNDLE_CONTRACT_VERSION } from './contract.js';
 export { EDGE_BUNDLE_SCHEMA } from './edge-bundle-schema.js';
-export { edgeBundleUrl, fetchEdgeBundle } from './fetch-bundle.js';
+export { edgeBundleUrl, fetchEdgeBundle, fetchEdgeBundleResult } from './fetch-bundle.js';
+export type { EdgeBundleFetchResult } from './fetch-bundle.js';
 export { createBundleCache } from './bundle-cache.js';
 export type { BundleCacheOptions, BundleStore } from './bundle-cache.js';
 export { injectTagsIntoHtml } from './inject-tags.js';
 export { isOwnPath } from './own-path.js';
+export {
+  FALLBACK_MAX_AGE_SECONDS,
+  MAX_TTL_SECONDS,
+  REJECTION_STATUSES,
+  RETRY_AFTER_FAILURE_SECONDS,
+  bundleTtlSeconds,
+  isBundleFresh,
+  isFallbackUsable,
+  isRejectionStatus,
+  isRetryBackedOff,
+} from './cache-policy.js';

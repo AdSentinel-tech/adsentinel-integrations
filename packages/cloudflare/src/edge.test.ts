@@ -20,6 +20,7 @@ function fakeCache(): Cache & { store: Map<string, Response> } {
     store,
     match: async (key: RequestInfo | URL) => { const r = store.get(String(key)); return r ? r.clone() : undefined; },
     put: async (key: RequestInfo | URL, res: Response) => { store.set(String(key), res); },
+    delete: async (key: RequestInfo | URL) => store.delete(String(key)),
   } as unknown as Cache & { store: Map<string, Response> };
 }
 
@@ -129,9 +130,9 @@ describe('loadBundle', () => {
     expect(calls).toBe(1);
   });
 
-  it('a failing control plane serves the stale copy, and nothing when there is none', async () => {
+  it('a failing control plane serves the stale copy (under 1 h old), and nothing when there is none', async () => {
     const cache = fakeCache();
-    const stale = new Response(JSON.stringify({ ...BUNDLE, cachedAt: Date.now() - 3_600_000 }));
+    const stale = new Response(JSON.stringify({ ...BUNDLE, cachedAt: Date.now() - 1_800_000 }));
     cache.store.set('https://page-kit.io/plugin-support/edge-bundle?host=www.pub.example', stale);
     const failing = (async () => new Response('nope', { status: 503 })) as typeof fetch;
     expect(await loadBundle(SETTINGS, 'www.pub.example', { fetch: failing, cache })).toMatchObject({ generation: 3 });
@@ -158,6 +159,77 @@ describe('loadBundle', () => {
       vi.advanceTimersByTime(61_000);
       await loadBundle(SETTINGS, 'www.pub.example', { fetch: failing });
       expect(calls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('caps the TTL at 900 s whatever ttlSeconds says', async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const fetcher = (async () => { calls++; return new Response(JSON.stringify({ ...BUNDLE, ttlSeconds: 86_400 })); }) as typeof fetch;
+      await loadBundle(SETTINGS, 'www.pub.example', { fetch: fetcher });
+      vi.advanceTimersByTime(899_000);
+      await loadBundle(SETTINGS, 'www.pub.example', { fetch: fetcher });
+      expect(calls).toBe(1);
+      vi.advanceTimersByTime(2_000);
+      await loadBundle(SETTINGS, 'www.pub.example', { fetch: fetcher });
+      expect(calls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Snippet: during an outage the last good copy serves for 1 h after its fetch, then nothing; one attempt per 60 s', async () => {
+    vi.useFakeTimers();
+    try {
+      let healthy = true;
+      let calls = 0;
+      const fetcher = (async () => { calls++; return healthy ? new Response(JSON.stringify(BUNDLE)) : new Response('down', { status: 503 }); }) as typeof fetch;
+      await loadBundle(SETTINGS, 'www.pub.example', { fetch: fetcher });
+      healthy = false;
+      vi.advanceTimersByTime(301_000);
+      expect(await loadBundle(SETTINGS, 'www.pub.example', { fetch: fetcher })).toMatchObject({ generation: 3 });
+      expect(calls).toBe(2);
+      vi.advanceTimersByTime(30_000);
+      expect(await loadBundle(SETTINGS, 'www.pub.example', { fetch: fetcher })).toMatchObject({ generation: 3 });
+      expect(calls).toBe(2); // backed off
+      vi.advanceTimersByTime(3_600_000 - 331_000 - 1_000); // 59 min 59 s after the fetch
+      expect(await loadBundle(SETTINGS, 'www.pub.example', { fetch: fetcher })).toMatchObject({ generation: 3 });
+      vi.advanceTimersByTime(2_000); // past 1 h, still in the back-off
+      expect(await loadBundle(SETTINGS, 'www.pub.example', { fetch: fetcher })).toBeNull();
+      vi.advanceTimersByTime(61_000); // a new attempt, which fails: still nothing
+      expect(await loadBundle(SETTINGS, 'www.pub.example', { fetch: fetcher })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Worker: a Cache API copy older than 1 h is not served, and is written with max-age 3600', async () => {
+    const cache = fakeCache();
+    cache.store.set('https://page-kit.io/plugin-support/edge-bundle?host=www.pub.example', new Response(JSON.stringify({ ...BUNDLE, cachedAt: Date.now() - 3_601_000 })));
+    const failing = (async () => new Response('nope', { status: 503 })) as typeof fetch;
+    expect(await loadBundle(SETTINGS, 'www.pub.example', { fetch: failing, cache })).toBeNull();
+    resetBundleMemory();
+    const ok = (async () => new Response(JSON.stringify(BUNDLE))) as typeof fetch;
+    await loadBundle(SETTINGS, 'www.pub.example', { fetch: ok, cache });
+    expect(cache.store.get('https://page-kit.io/plugin-support/edge-bundle?host=www.pub.example')?.headers.get('cache-control')).toBe('public, max-age=3600');
+  });
+
+  it.each([401, 403, 404])('a %i drops the copy at once, from memory and from the Cache API', async (status) => {
+    vi.useFakeTimers();
+    try {
+      const cache = fakeCache();
+      let answer = 200;
+      const fetcher = (async () => (answer === 200 ? new Response(JSON.stringify(BUNDLE)) : new Response('no', { status: answer }))) as typeof fetch;
+      await loadBundle(SETTINGS, 'www.pub.example', { fetch: fetcher, cache });
+      vi.advanceTimersByTime(301_000);
+      answer = status;
+      expect(await loadBundle(SETTINGS, 'www.pub.example', { fetch: fetcher, cache })).toBeNull();
+      expect(cache.store.size).toBe(0);
+      vi.advanceTimersByTime(10_000);
+      expect(await loadBundle(SETTINGS, 'www.pub.example', { fetch: fetcher, cache })).toBeNull();
     } finally {
       vi.useRealTimers();
     }

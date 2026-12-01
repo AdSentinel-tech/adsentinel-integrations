@@ -73,6 +73,15 @@ configuration to take effect.
 For HTML that must reflect a rotation without a rebuild, inject the tags at the
 edge (the Cloudflare publisher edge) or at request time instead.
 
+## Caching your tags
+
+The tags are fetched once per build and written into the output: the runtime
+caching rule of the other integrations (900 s at most, 1 hour of fallback during
+an outage, nothing after a 401/403/404) does not apply to a built file. A build
+keeps its tags until the next build; if a fetch fails at build time, that build
+ships without tags. To follow the rule at request time, inject the tags at the
+edge (`@adsentinel/cloudflare`) or from a server adapter instead.
+
 ## Fail-open
 
 AdSentinel never breaks your build. If the control API is unreachable, the

@@ -3,7 +3,7 @@
  * a 200 bundle, and fails open (null) on every error path.
  */
 import { describe, it, expect, vi } from 'vitest';
-import { fetchEdgeBundle, edgeBundleUrl } from './fetch-bundle.js';
+import { fetchEdgeBundle, fetchEdgeBundleResult, edgeBundleUrl } from './fetch-bundle.js';
 import { API_ID_HEADER, API_KEY_HEADER } from './constants.js';
 import { CONTRACT_VERSION_HEADER, EDGE_BUNDLE_CONTRACT_VERSION } from './contract.js';
 import type { EdgeBundle, PluginSettings } from './types.js';
@@ -99,5 +99,28 @@ describe('fetchEdgeBundle', () => {
   it('returns null on a malformed body', async () => {
     const fetchImpl = (async () => jsonResponse({ nonsense: true })) as unknown as typeof fetch;
     expect(await fetchEdgeBundle({ ...SETTINGS, fetchImpl })).toBeNull();
+  });
+});
+
+describe('fetchEdgeBundleResult', () => {
+  it.each([401, 403, 404])('%i is a rejection (the fallback must be dropped)', async (status) => {
+    const fetchImpl = (async () => jsonResponse({ error: 'unauthorized' }, status)) as unknown as typeof fetch;
+    expect(await fetchEdgeBundleResult({ ...SETTINGS, fetchImpl })).toEqual({ outcome: 'rejected', status });
+  });
+
+  it('5xx, network errors and malformed bodies are transient failures', async () => {
+    const outage = (async () => jsonResponse({ error: 'boom' }, 503)) as unknown as typeof fetch;
+    const down = (async () => {
+      throw new Error('ECONNREFUSED');
+    }) as unknown as typeof fetch;
+    const malformed = (async () => jsonResponse({ nonsense: true })) as unknown as typeof fetch;
+    for (const fetchImpl of [outage, down, malformed]) {
+      expect(await fetchEdgeBundleResult({ ...SETTINGS, fetchImpl })).toEqual({ outcome: 'failed' });
+    }
+  });
+
+  it('a 200 bundle is ok', async () => {
+    const fetchImpl = (async () => jsonResponse(BUNDLE)) as unknown as typeof fetch;
+    expect(await fetchEdgeBundleResult({ ...SETTINGS, fetchImpl })).toEqual({ outcome: 'ok', bundle: BUNDLE });
   });
 });

@@ -2,6 +2,7 @@
 //
 //   node tools/wordpress-plugin.mjs lint     -> `php -l` on every PHP file, and the
 //                                              plugin header / readme versions agree
+//   node tools/wordpress-plugin.mjs test     -> the caching-rule tests in wordpress/tests (fake WordPress)
 //   node tools/wordpress-plugin.mjs package  -> artifacts/wordpress/adsentinel-wordpress-<version>.zip
 //   node tools/wordpress-plugin.mjs version  -> prints the plugin version
 //
@@ -27,17 +28,32 @@ function pluginVersion() {
   return header;
 }
 
+/** True when `php` is installed; outside CI a missing PHP skips the step with a notice. */
+function requirePhp() {
+  if (spawnSync('php', ['--version'], { stdio: 'ignore' }).status === 0) return true;
+  if (process.env.CI) throw new Error('php is required in CI for the WordPress plugin');
+  console.log('php not installed: step skipped (it runs in CI).');
+  return false;
+}
+
 function lint() {
   const version = pluginVersion();
   const phpFiles = readdirSync(PLUGIN_DIR).filter((name) => name.endsWith('.php'));
-  const hasPhp = spawnSync('php', ['--version'], { stdio: 'ignore' }).status === 0;
-  if (!hasPhp) {
-    if (process.env.CI) throw new Error('php is required in CI to lint the WordPress plugin');
-    console.log('php not installed: syntax check skipped (it runs in CI).');
-  } else {
-    for (const file of phpFiles) execFileSync('php', ['-l', join(PLUGIN_DIR, file)], { stdio: 'inherit' });
+  if (requirePhp()) {
+    for (const file of [...phpFiles, ...readdirSync(join(PLUGIN_DIR, 'tests')).filter((name) => name.endsWith('.php')).map((name) => join('tests', name))]) {
+      execFileSync('php', ['-l', join(PLUGIN_DIR, file)], { stdio: 'inherit' });
+    }
   }
   console.log(`WordPress plugin ${version}: ${phpFiles.length} PHP file(s) checked.`);
+}
+
+/** Runs every `wordpress/tests/*-test.php` script; each exits non-zero on a failure. */
+function test() {
+  if (!requirePhp()) return;
+  const testDir = join(PLUGIN_DIR, 'tests');
+  const scripts = readdirSync(testDir).filter((name) => name.endsWith('-test.php'));
+  for (const file of scripts) execFileSync('php', [join(testDir, file)], { stdio: 'inherit' });
+  console.log(`WordPress plugin: ${scripts.length} test script(s) passed.`);
 }
 
 function packageZip() {
@@ -61,9 +77,10 @@ function packageZip() {
 
 const command = process.argv[2];
 if (command === 'lint') lint();
+else if (command === 'test') test();
 else if (command === 'package') packageZip();
 else if (command === 'version') console.log(pluginVersion());
 else {
-  console.error('usage: wordpress-plugin.mjs <lint|package|version>');
+  console.error('usage: wordpress-plugin.mjs <lint|test|package|version>');
   process.exit(1);
 }
